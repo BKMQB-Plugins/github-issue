@@ -5,6 +5,7 @@ wit_bindgen::generate!({
 
 mod aliases;
 mod management;
+mod quote;
 
 use aliases::{ALIAS_PREFIX, normalize_alias, parse_github_repository, parse_repository_path};
 use bkm::plugin::{queries, types};
@@ -19,6 +20,8 @@ use types::{
 };
 
 const CREATE_ISSUE_COMMAND_ID: &str = "create-issue";
+
+const COMMENT_ID: &str = "create-comment";
 
 pub struct GithubIssuePlugin;
 
@@ -62,7 +65,7 @@ impl LifecycleGuest for GithubIssuePlugin {
 impl HandlerGuest for GithubIssuePlugin {
     fn on_event(event: EventEnvelope) -> Result<HandlerOutput, PluginError> {
         match event.payload {
-            EventPayload::MessageCreated(message) => {
+            EventPayload::MessageCreated(ref message) => {
                 let Some(command) = queries::command_context() else {
                     return Ok(ignored());
                 };
@@ -79,7 +82,8 @@ impl HandlerGuest for GithubIssuePlugin {
                 if command.name.eq_ignore_ascii_case("aliasRepo") {
                     return handle_alias(&event.event_id, &command.arguments, &prefix);
                 }
-                if command.name.eq_ignore_ascii_case("issue") {
+                let comment = command.name.eq_ignore_ascii_case("comment");
+                if comment || command.name.eq_ignore_ascii_case("issue") {
                     return handle_issue(
                         &event.event_id,
                         &event.adapter_id,
@@ -89,6 +93,8 @@ impl HandlerGuest for GithubIssuePlugin {
                         &message.message_id,
                         &command.arguments,
                         &prefix,
+                        comment,
+                        quote::extract(&event).as_deref(),
                     );
                 }
                 Ok(ignored())
@@ -193,22 +199,78 @@ fn handle_issue(
     message_id: &str,
     arguments: &str,
     prefix: &str,
+    comment: bool,
+    quote: Option<&str>,
 ) -> Result<HandlerOutput, PluginError> {
-    let (first_line, user_body) = arguments.split_once('\n').unwrap_or((arguments, ""));
-    let first_line = first_line.trim_end_matches('\r');
+    let usage = || {
+        reply(
+            event_id,
+            if comment {
+                format!("用法：{prefix}comment <仓库别名> <Issue 编号> <评论内容>")
+            } else {
+                format!("用法：{prefix}issue <仓库别名> <标题>，后续行作为正文。")
+            },
+        )
+    };
+    let (first_line, rest) = arguments.split_once('\n').unwrap_or((arguments, ""));
     let mut parts = first_line.split_whitespace();
     let Some(alias) = parts.next().and_then(normalize_alias) else {
-        return Ok(reply(
-            event_id,
-            format!("用法：{prefix}issue <仓库别名> <标题>，后续行作为正文。"),
-        ));
+        return Ok(usage());
     };
-    let title = parts.collect::<Vec<_>>().join(" ");
-    if title.is_empty() || title.chars().count() > 256 {
-        return Ok(reply(event_id, "Issue 标题不能为空且不能超过 256 个字符。"));
+    let (title, number, text) = if comment {
+        let Some(raw) = parts.next() else {
+            return Ok(usage());
+        };
+        let tail = arguments
+            .trim_start()
+            .split_once(char::is_whitespace)
+            .and_then(|(_, tail)| tail.trim_start().strip_prefix(raw))
+            .unwrap_or_default();
+        let text = if tail
+            .split('\n')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        {
+            rest
+        } else {
+            tail.trim_start()
+        };
+        let digits = raw.strip_prefix('#').unwrap_or(raw);
+        let Some(number) = digits
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0 && !digits.starts_with('+'))
+        else {
+            return Ok(usage());
+        };
+        (format!("评论 #{number}"), Some(number), text)
+    } else {
+        let title = parts.collect::<Vec<_>>().join(" ");
+        if title.is_empty() || title.chars().count() > 256 {
+            return Ok(reply(event_id, "Issue 标题不能为空且不能超过 256 个字符。"));
+        }
+        (title, None, rest)
+    };
+    let mut user_body = text.to_owned();
+    if let Some(quote) = quote {
+        if !user_body.is_empty() {
+            user_body.push_str("\n\n");
+        }
+        user_body.push_str("> ");
+        user_body.push_str(
+            &quote
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .replace('\n', "\n> "),
+        );
+    }
+    if comment && user_body.trim().is_empty() {
+        return Ok(usage());
     }
     let body = issue_body_with_source(
-        user_body,
+        &user_body,
         adapter_id,
         sender_id,
         display_name,
@@ -221,11 +283,11 @@ fn handle_issue(
     if alias == "TEST" {
         return Ok(reply(
             event_id,
-            issue_test_reply(&title, user_body, sender_id, target),
+            issue_test_reply(&title, &user_body, sender_id, target),
         ));
     }
     if !can_submit()? {
-        return Ok(reply(event_id, "你没有通过此插件创建 Issue 的权限。"));
+        return Ok(reply(event_id, "你没有通过此插件提交 Issue 或评论的权限。"));
     }
     let key = format!("{ALIAS_PREFIX}{alias}");
     let Some(repository) = queries::state_get(&key).map_err(host_error)? else {
@@ -241,29 +303,41 @@ fn handle_issue(
     Ok(HandlerOutput {
         disposition: Disposition::Continue,
         state_ops: Vec::new(),
-        commands: vec![create_issue_command(event_id, &repository, &title, &body)?],
+        commands: vec![submission_command(
+            event_id,
+            &repository,
+            &title,
+            &body,
+            number,
+        )?],
         diagnostics: Vec::new(),
     })
 }
 
-fn create_issue_command(
+fn submission_command(
     event_id: &str,
     repository: &str,
     title: &str,
     body: &str,
+    number: Option<u64>,
 ) -> Result<Command, PluginError> {
-    let request_body = serde_json::to_vec(&json!({
-        "title": title,
-        "body": body,
-    }))
-    .map_err(|error| permanent(&error.to_string()))?;
+    let (id, suffix, payload) = match number {
+        Some(n) => (COMMENT_ID, format!("/{n}/comments"), json!({"body":body})),
+        None => (
+            CREATE_ISSUE_COMMAND_ID,
+            String::new(),
+            json!({"title":title,"body":body}),
+        ),
+    };
+    let request_body =
+        serde_json::to_vec(&payload).map_err(|error| permanent(&error.to_string()))?;
     Ok(Command {
-        command_id: CREATE_ISSUE_COMMAND_ID.to_owned(),
+        command_id: id.to_owned(),
         idempotency_key: Some(format!("{event_id}/github-issue")),
         deadline_ms: Some(15_000),
         payload: CommandPayload::HttpRequest(HttpRequestCommand {
             method: "POST".to_owned(),
-            url: format!("https://api.github.com/repos/{repository}/issues"),
+            url: format!("https://api.github.com/repos/{repository}/issues{suffix}"),
             headers: vec![
                 HttpHeader {
                     name: "Accept".to_owned(),
@@ -294,7 +368,12 @@ fn handle_action_completion(
     event_id: &str,
     completion: ActionCompleted,
 ) -> Result<HandlerOutput, PluginError> {
-    if completion.command_id != CREATE_ISSUE_COMMAND_ID || completion.kind != "http.request" {
+    let operation = match completion.command_id.as_str() {
+        COMMENT_ID => "评论追加",
+        CREATE_ISSUE_COMMAND_ID => "Issue 创建",
+        _ => return Ok(ignored()),
+    };
+    if completion.kind != "http.request" {
         return Ok(ignored());
     }
     if completion.status != ActionStatus::Succeeded {
@@ -303,14 +382,29 @@ fn handle_action_completion(
             .as_deref()
             .map(safe_excerpt)
             .unwrap_or_else(|| "请求未成功完成".to_owned());
-        return Ok(reply(event_id, format!("GitHub Issue 创建失败：{detail}")));
+        return Ok(reply(event_id, format!("GitHub {operation}失败：{detail}")));
     }
     let Some(result) = completion.result_data else {
-        return Ok(reply(event_id, "GitHub Issue 创建失败：Host 未返回响应。"));
+        return Ok(reply(
+            event_id,
+            format!("GitHub {operation}失败：Host 未返回响应。"),
+        ));
     };
     let response: HttpResponse = serde_json::from_slice(&result.data)
         .map_err(|error| permanent(&format!("invalid HTTP completion: {error}")))?;
     if response.status == 201 {
+        if completion.command_id == COMMENT_ID {
+            #[derive(Deserialize)]
+            struct Comment {
+                html_url: String,
+            }
+            let created: Comment = serde_json::from_slice(&response.body)
+                .map_err(|error| permanent(&format!("invalid GitHub comment: {error}")))?;
+            return Ok(reply(
+                event_id,
+                format!("✅ GitHub 评论追加成功\n{}", created.html_url),
+            ));
+        }
         let created: GithubIssueResponse = serde_json::from_slice(&response.body)
             .map_err(|error| permanent(&format!("invalid GitHub response: {error}")))?;
         return Ok(reply(
@@ -328,7 +422,7 @@ fn handle_action_completion(
     Ok(reply(
         event_id,
         format!(
-            "❌ GitHub Issue 创建失败\nHTTP {}：{}",
+            "❌ GitHub {operation}失败\nHTTP {}：{}",
             response.status,
             safe_excerpt(&message)
         ),
@@ -501,10 +595,99 @@ struct GithubErrorResponse {
 #[cfg(test)]
 mod tests {
     use super::{
-        CommandPayload, MessageTarget, create_issue_command, issue_body_with_source,
-        issue_test_reply, normalize_alias, parse_github_repository, source_parts,
+        CommandPayload, MessageTarget, issue_body_with_source, issue_test_reply, normalize_alias,
+        parse_github_repository, source_parts, submission_command,
     };
     use super::{GithubIssuePlugin, LifecycleGuest, is_administrator, types};
+
+    fn preview(args: &str, comment: bool, quote: Option<&str>) -> String {
+        let output = super::handle_issue(
+            "e",
+            "a",
+            "s",
+            None,
+            &MessageTarget::Private("p".into()),
+            "m",
+            args,
+            "/",
+            comment,
+            quote,
+        )
+        .unwrap();
+        let [cmd] = output.commands.as_slice() else {
+            panic!()
+        };
+        let CommandPayload::MessageReply(reply) = &cmd.payload else {
+            panic!()
+        };
+        reply.content.clone()
+    }
+
+    #[test]
+    fn comments_and_issues_quote_each_line_in_dry_runs() {
+        assert!(
+            preview("TEST 23\r\n    first\n    second", true, None)
+                .contains("正文：\n    first\n    second")
+        );
+
+        assert!(preview("TEST 标题\n描述", false, Some("一\r\n二")).contains("描述\n\n> 一\n> 二"));
+        assert!(preview("TEST #23", true, Some("引用")).contains("评论 #23\n正文：\n> 引用"));
+        assert!(preview("TEST 23 内容  内容\n第二行", true, None).contains("内容  内容\n第二行"));
+        for args in [
+            "TEST",
+            "TEST 0 文本",
+            "TEST -1 文本",
+            "TEST 1/2 文本",
+            "TEST 12",
+        ] {
+            assert!(preview(args, true, None).starts_with("用法：/comment"));
+        }
+    }
+
+    #[test]
+    fn comment_api_accepts_a_response_without_issue_fields() {
+        let cmd = submission_command("e", "owner/repo", "", "正文", Some(12)).unwrap();
+        let CommandPayload::HttpRequest(req) = cmd.payload else {
+            panic!()
+        };
+        assert_eq!(
+            req.url,
+            "https://api.github.com/repos/owner/repo/issues/12/comments"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&req.body.unwrap()).unwrap(),
+            serde_json::json!({"body":"正文"})
+        );
+        let body = br#"{"html_url":"https://github.com/owner/repo/issues/12#issuecomment-1"}"#;
+        let output = super::handle_action_completion(
+            "e",
+            types::ActionCompleted {
+                source_event_id: "e".into(),
+                source_invocation_id: "i".into(),
+                command_id: cmd.command_id,
+                kind: "http.request".into(),
+                status: types::ActionStatus::Succeeded,
+                retryable: false,
+                error_code: None,
+                error_message: None,
+                result_data: Some(types::EncodedValue {
+                    schema_version: "1".into(),
+                    content_type: "application/json".into(),
+                    data: serde_json::to_vec(
+                        &serde_json::json!({"status":201,"body":body.as_slice()}),
+                    )
+                    .unwrap(),
+                }),
+            },
+        )
+        .unwrap();
+        let CommandPayload::MessageReply(reply) = &output.commands[0].payload else {
+            panic!()
+        };
+        assert!(
+            reply.content.contains("评论追加成功") && reply.content.ends_with("#issuecomment-1")
+        );
+    }
 
     #[test]
     fn issue_arguments_preserve_multiline_body_exactly() {
@@ -517,6 +700,8 @@ mod tests {
             "message",
             "TEST 标题\n\n 第一行\r\n第二行\n ",
             "喵!",
+            false,
+            None,
         )
         .unwrap();
         let CommandPayload::MessageReply(reply) = &output.commands[0].payload else {
@@ -540,6 +725,8 @@ mod tests {
             "message",
             "",
             "喵!",
+            false,
+            None,
         )
         .unwrap();
         let CommandPayload::MessageReply(reply) = &output.commands[0].payload else {
@@ -622,11 +809,12 @@ mod tests {
             &MessageTarget::Group("group-open-id".to_owned()),
             "message-id",
         );
-        let command = create_issue_command(
+        let command = submission_command(
             "event-1",
             "Jasons-impart/Create-Delight-Core",
             "测试标题",
             &issue_body,
+            None,
         )
         .unwrap();
         let CommandPayload::HttpRequest(request) = command.payload else {

@@ -10,7 +10,7 @@ default_locale = "zh-CN"
 
 [metadata.locales."zh-CN"]
 name = "GitHub Issue Reporter"
-description = "通过聊天命令管理仓库别名并创建 GitHub Issue"
+description = "通过聊天命令管理仓库别名、创建 GitHub Issue 和追加评论"
 
 [[subscriptions]]
 id = "message-handler"
@@ -38,9 +38,15 @@ description = "绑定 GitHub 仓库别名：/aliasRepo <别名> <仓库 URL>"
 [[commands]]
 name = "issue"
 aliases = []
-description = "创建 GitHub Issue：/issue <别名> <标题>，后续行作为正文"
+description = "创建 GitHub Issue：/issue <别名> <标题>，后续行作为正文，支持引用"
+
+[[commands]]
+name = "comment"
+aliases = []
+description = "追加评论：/comment <别名> <Issue 编号> <内容>，支持引用"
 
 [permissions]
+event_extensions = ["qq.official.raw"]
 actions = ["message.reply"]
 storage = "private"
 storage_quota_bytes = 1048576
