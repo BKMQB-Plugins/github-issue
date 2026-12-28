@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 repo, host, target = map(Path, sys.argv[1:])
 (target / 'src').mkdir()
-for name in ['quote.rs', 'aliases.rs', 'management.rs', 'management_tests.rs']:
+for name in ['transfer.rs', 'quote.rs', 'aliases.rs', 'management.rs', 'management_tests.rs']:
     (target / 'src' / name).symlink_to(repo / 'src' / name)
 (target / 'wit').symlink_to(repo / 'wit')
 manifest = (repo / 'Cargo.toml').read_text() + '\n[dev-dependencies]\n'

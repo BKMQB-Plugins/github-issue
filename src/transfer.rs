@@ -1,0 +1,559 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use super::transfer_handler::{
+    Command, HttpDownloadCommand, HttpUploadCommand, Output, TransferPayload,
+};
+use super::types::{
+    ActionStatus, CommandPayload, DeleteState, Disposition, HttpHeader, PutState, StateOp,
+};
+use super::{
+    ActionCompleted, HttpResponse, PluginError, core_output, host_error, permanent, queries, reply,
+};
+
+const PREFIX: &str = "github-image-";
+const SOURCE: &str = "---\nSubmitted via BroKnowMyQQBot\n";
+const ASSET_PREFIX: &str = "https://github.com/user-attachments/assets/";
+const MAX_ASSET_ID: usize = 128;
+const BODY_LIMIT: usize = 60_000;
+const TTL_MS: i64 = 10 * 60_000;
+const STATE_PREFIX: &str = "github-images/";
+const TIMEOUT: u64 = 15_000;
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    #[serde(default)]
+    expires: i64,
+    original_event: String,
+    source_event: String,
+    repository: String,
+    number: Option<u64>,
+    title: String,
+    body: String,
+    urls: Vec<String>,
+    repository_id: Option<u64>,
+    uploading: bool,
+    index: usize,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    asset_id: String,
+    mime_type: String,
+}
+
+fn markdown(number: usize, url: &str) -> String {
+    format!("![图片 {number}]({url})\n\n")
+}
+
+fn valid_url(url: &str) -> bool {
+    let Some(query) = url.strip_prefix("https://multimedia.nt.qq.com.cn/download") else {
+        return false;
+    };
+    (query.is_empty() || query.starts_with('?'))
+        && url.len() <= 8192
+        && !url.contains(['#', '\\'])
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+#[derive(Debug)]
+enum Failure {
+    Http(u16),
+    Host(ActionStatus),
+    Format,
+    Invalid,
+    Expired,
+}
+
+fn failure(event_id: &str, stage: &str, reason: Failure) -> Output {
+    let detail = match reason {
+        Failure::Http(status) => format!("HTTP {status}"),
+        Failure::Host(status) => format!("{status:?}"),
+        Failure::Format => "仅支持 PNG、JPEG、GIF 或 WebP".into(),
+        Failure::Invalid => "数据无效".into(),
+        Failure::Expired => "任务已过期，请重新发送".into(),
+    };
+    core_output(reply(
+        event_id,
+        format!("{stage}失败（{detail}），未提交 Issue 或评论。"),
+    ))
+}
+
+pub(super) fn validate(urls: &[String], bytes: usize) -> Result<(), &'static str> {
+    if !(1..=4).contains(&urls.len()) || !urls.iter().all(|url| valid_url(url)) {
+        return Err("图片地址无效或超过 4 张，未提交。");
+    }
+    if bytes + urls.len() * (markdown(1, ASSET_PREFIX).len() + MAX_ASSET_ID) > BODY_LIMIT {
+        return Err("正文过长，请缩短正文后再添加图片。");
+    }
+    Ok(())
+}
+
+pub(super) fn timer(kind: &str, token: &str, expires: i64) -> Command {
+    let task_id = format!("{kind}-{token}-{expires}");
+    Command {
+        command_id: task_id.clone(),
+        idempotency_key: Some(task_id.clone()),
+        deadline_ms: None,
+        payload: TransferPayload::Core(CommandPayload::ScheduleCreate(
+            crate::types::ScheduleCreateCommand {
+                task_id,
+                run_at_ms: expires,
+                payload: crate::types::EncodedValue {
+                    schema_version: "1.0".into(),
+                    content_type: "application/json".into(),
+                    data: b"null".to_vec(),
+                },
+            },
+        )),
+    }
+}
+
+pub(super) fn cleanup(task: &crate::types::ScheduleTriggered) -> Result<Output, PluginError> {
+    let mut output = core_output(super::ignored());
+    if let Some((token, _)) = task
+        .task_id
+        .strip_prefix("image-")
+        .and_then(|v| v.split_once('-'))
+    {
+        let key = key(token);
+        if let Some(state) = queries::state_get(&key).map_err(host_error)? {
+            if expired(&state.value, task.scheduled_at_ms) {
+                output.disposition = Disposition::Continue;
+                output.state_ops.push(StateOp::Delete(DeleteState {
+                    key,
+                    expected_revision: Some(state.revision),
+                }));
+            }
+        }
+    }
+    Ok(output)
+}
+
+pub(super) fn start(
+    event_id: &str,
+    command: super::Command,
+    urls: Vec<String>,
+) -> Result<Output, PluginError> {
+    let now = queries::invocation_time_ms();
+    let mut output = start_with(event_id, command, urls, now, queries::state_get)?;
+    if let [StateOp::Put(put)] = output.state_ops.as_slice() {
+        output.commands.insert(
+            0,
+            timer(
+                "image",
+                put.key.trim_start_matches(STATE_PREFIX),
+                now.saturating_add(TTL_MS),
+            ),
+        );
+        let entries = queries::state_scan(STATE_PREFIX, 8).map_err(host_error)?;
+        let deletes = expired_entries(entries, &put.key, now);
+        output.state_ops.splice(..0, deletes);
+    }
+    Ok(output)
+}
+
+fn expired_entries(
+    entries: Vec<crate::types::StateEntry>,
+    current: &str,
+    now: i64,
+) -> Vec<StateOp> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.key != current && expired(&entry.value, now))
+        .map(|entry| {
+            StateOp::Delete(DeleteState {
+                key: entry.key,
+                expected_revision: Some(entry.revision),
+            })
+        })
+        .collect()
+}
+
+fn expired(value: &[u8], now: i64) -> bool {
+    #[derive(Deserialize)]
+    struct Expiry {
+        expires: i64,
+    }
+    !serde_json::from_slice::<Expiry>(value).is_ok_and(|state| state.expires > now)
+}
+
+fn start_with(
+    event_id: &str,
+    command: super::Command,
+    urls: Vec<String>,
+    now: i64,
+    get: impl FnOnce(&str) -> Result<Option<super::types::StateValue>, super::types::HostError>,
+) -> Result<Output, PluginError> {
+    let CommandPayload::HttpRequest(mut request) = command.payload else {
+        return Err(permanent("expected submission request"));
+    };
+    let (repository, suffix) = request
+        .url
+        .strip_prefix("https://api.github.com/repos/")
+        .and_then(|path| path.rsplit_once("/issues"))
+        .ok_or_else(|| permanent("invalid submission URL"))?;
+    let number = if suffix.is_empty() {
+        None
+    } else {
+        Some(
+            suffix
+                .strip_prefix('/')
+                .and_then(|s| s.strip_suffix("/comments"))
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| permanent("invalid comment URL"))?,
+        )
+    };
+    #[derive(Deserialize)]
+    struct Submission {
+        #[serde(default)]
+        title: String,
+        body: String,
+    }
+    let submission: Submission = serde_json::from_slice(&request.body.take().unwrap_or_default())
+        .map_err(|_| permanent("invalid submission body"))?;
+    if let Err(reason) = validate(&urls, submission.body.len()) {
+        return Ok(core_output(reply(event_id, reason)));
+    }
+    let pending = Pending {
+        expires: now.saturating_add(TTL_MS),
+        original_event: event_id.into(),
+        source_event: event_id.into(),
+        repository: repository.into(),
+        number,
+        title: submission.title,
+        body: submission.body,
+        urls,
+        repository_id: None,
+        uploading: false,
+        index: 0,
+    };
+    request.method = "GET".into();
+    request.url = format!("https://api.github.com/repos/{repository}");
+    request
+        .headers
+        .retain(|h| !h.name.eq_ignore_ascii_case("content-type"));
+    let mut hash = DefaultHasher::new();
+    event_id.hash(&mut hash);
+    let token = format!("{:016x}", hash.finish());
+    let revision = match get(&key(&token)).map_err(host_error)? {
+        Some(state) if expired(&state.value, now) => Some(state.revision),
+        Some(_) => return Ok(core_output(super::ignored())),
+        None => None,
+    };
+    pending.emit(
+        &token,
+        revision,
+        TransferPayload::Core(CommandPayload::HttpRequest(request)),
+    )
+}
+
+fn key(token: &str) -> String {
+    format!("{STATE_PREFIX}{token}")
+}
+
+fn response<T: DeserializeOwned>(data: &[u8], status: u16) -> Result<T, Failure> {
+    let http: HttpResponse = serde_json::from_slice(data).map_err(|_| Failure::Invalid)?;
+    if http.status != status {
+        return Err(Failure::Http(http.status));
+    }
+    serde_json::from_slice(&http.body).map_err(|_| Failure::Invalid)
+}
+
+enum Next {
+    Transfer(TransferPayload),
+    Submit(super::Command),
+}
+
+impl Pending {
+    fn kind(&self) -> &'static str {
+        if self.repository_id.is_none() {
+            "http.request"
+        } else if self.uploading {
+            "http.upload"
+        } else {
+            "http.download"
+        }
+    }
+
+    fn id(&self, token: &str) -> String {
+        format!(
+            "{PREFIX}{token}-{}-{}-{}",
+            self.expires,
+            self.kind(),
+            self.index
+        )
+    }
+
+    fn emit(
+        &self,
+        token: &str,
+        revision: Option<u64>,
+        payload: TransferPayload,
+    ) -> Result<Output, PluginError> {
+        let id = self.id(token);
+        Ok(Output {
+            disposition: Disposition::Continue,
+            state_ops: vec![StateOp::Put(PutState {
+                key: key(token),
+                expected_revision: revision,
+                value: serde_json::to_vec(self)
+                    .map_err(|_| permanent("cannot save image state"))?,
+            })],
+            commands: vec![Command {
+                idempotency_key: Some(format!("{}/{id}", self.original_event)),
+                command_id: id,
+                deadline_ms: Some(TIMEOUT),
+                payload,
+            }],
+            diagnostics: vec![],
+        })
+    }
+
+    fn advance(&mut self, data: &[u8]) -> Result<Next, Failure> {
+        if let Some(repository_id) = self.repository_id {
+            if !self.uploading {
+                let asset: Asset = serde_json::from_slice(data).map_err(|_| Failure::Invalid)?;
+                let mime = asset
+                    .mime_type
+                    .strip_prefix("image/")
+                    .ok_or(Failure::Format)?;
+                let extension = match mime {
+                    "jpeg" => "jpg",
+                    "png" | "gif" | "webp" => mime,
+                    _ => return Err(Failure::Format),
+                };
+                if asset.asset_id.is_empty() {
+                    return Err(Failure::Invalid);
+                }
+                self.uploading = true;
+                let name = format!("image-{}.{extension}", self.index + 1);
+                return Ok(Next::Transfer(TransferPayload::HttpUpload(
+                    HttpUploadCommand {
+                        asset_id: asset.asset_id,
+                        url: format!(
+                            "https://uploads.github.com/user-attachments/assets?name={name}&content_type=image%2F{mime}&repository_id={repository_id}"
+                        ),
+                        headers: vec![
+                            HttpHeader {
+                                name: "Content-Type".into(),
+                                value: "application/octet-stream".into(),
+                            },
+                            HttpHeader {
+                                name: "User-Agent".into(),
+                                value: concat!(
+                                    "bkmqb-plugin-github-issue/",
+                                    env!("CARGO_PKG_VERSION")
+                                )
+                                .into(),
+                            },
+                        ],
+                        timeout_ms: TIMEOUT,
+                        max_response_bytes: 128 * 1024,
+                    },
+                )));
+            }
+            #[derive(Deserialize)]
+            struct Uploaded {
+                url: String,
+            }
+            let Uploaded { url } = response(data, 201)?;
+            let id = url.strip_prefix(ASSET_PREFIX).ok_or(Failure::Invalid)?;
+            if id.is_empty()
+                || id.len() > MAX_ASSET_ID
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(Failure::Invalid);
+            }
+            let pos = self.body.rfind(SOURCE).ok_or(Failure::Invalid)?;
+            self.body.insert_str(pos, &markdown(self.index + 1, &url));
+            if self.body.len() > BODY_LIMIT {
+                return Err(Failure::Invalid);
+            }
+            self.index += 1;
+            self.uploading = false;
+            if self.index == self.urls.len() {
+                let command = super::submission_command(
+                    &self.original_event,
+                    &self.repository,
+                    &self.title,
+                    &self.body,
+                    self.number,
+                )
+                .map_err(|_| Failure::Invalid)?;
+                return Ok(Next::Submit(command));
+            }
+        } else {
+            #[derive(Deserialize)]
+            struct Repository {
+                id: u64,
+            }
+            let repository: Repository = response(data, 200)?;
+            if repository.id == 0 {
+                return Err(Failure::Invalid);
+            }
+            self.repository_id = Some(repository.id);
+        }
+        let url = std::mem::take(self.urls.get_mut(self.index).ok_or(Failure::Invalid)?);
+        if !valid_url(&url) {
+            return Err(Failure::Invalid);
+        }
+        Ok(Next::Transfer(TransferPayload::HttpDownload(
+            HttpDownloadCommand {
+                url,
+                headers: vec![],
+                timeout_ms: TIMEOUT,
+                max_response_bytes: 8 * 1024 * 1024,
+            },
+        )))
+    }
+}
+
+pub(super) fn complete(
+    event_id: &str,
+    completion: &ActionCompleted,
+) -> Result<Option<Output>, PluginError> {
+    complete_with(
+        event_id,
+        completion,
+        queries::invocation_time_ms(),
+        queries::state_get,
+    )
+}
+
+fn complete_with(
+    event_id: &str,
+    completion: &ActionCompleted,
+    now: i64,
+    get: impl FnOnce(&str) -> Result<Option<super::types::StateValue>, super::types::HostError>,
+) -> Result<Option<Output>, PluginError> {
+    if completion.kind == "schedule.create" && completion.status != ActionStatus::Succeeded {
+        if let Some((token, stamp)) = completion
+            .command_id
+            .strip_prefix("image-")
+            .and_then(|s| s.split_once('-'))
+        {
+            let mut output = core_output(super::ignored());
+            if let Some(state) = get(&key(token)).map_err(host_error)? {
+                if let Ok(p) = serde_json::from_slice::<Pending>(&state.value) {
+                    if p.original_event == completion.source_event_id
+                        && p.expires.to_string() == stamp
+                    {
+                        output =
+                            failure(event_id, "定时清理注册", Failure::Host(completion.status));
+                        output.state_ops.push(StateOp::Delete(DeleteState {
+                            key: key(token),
+                            expected_revision: Some(state.revision),
+                        }));
+                    }
+                }
+            }
+            return Ok(Some(output));
+        }
+    }
+    let Some((token, _)) = completion
+        .command_id
+        .strip_prefix(PREFIX)
+        .and_then(|id| id.split_once('-'))
+    else {
+        return Ok(None);
+    };
+    if token.len() != 16 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let created = completion.status == ActionStatus::Succeeded
+        && completion.kind == "http.upload"
+        && completion
+            .result_data
+            .as_ref()
+            .and_then(|r| serde_json::from_slice::<HttpResponse>(&r.data).ok())
+            .is_some_and(|r| r.status == 201);
+    let Some(state) = get(&key(token)).map_err(host_error)? else {
+        return Ok(Some(core_output(super::ignored())));
+    };
+    if state.value.starts_with(b"{\"done\":true,") {
+        return Ok(Some(core_output(super::ignored())));
+    }
+    let mut pending: Pending =
+        serde_json::from_slice(&state.value).map_err(|_| permanent("invalid image state"))?;
+    if pending.source_event != completion.source_event_id
+        || pending.id(token) != completion.command_id
+        || pending.kind() != completion.kind
+    {
+        return Ok(Some(core_output(super::ignored())));
+    }
+    pending.source_event = event_id.into();
+    let stage = match pending.kind() {
+        "http.request" => "GitHub 仓库查询",
+        "http.download" => "QQ 图片下载",
+        _ => "GitHub 图片上传",
+    };
+    let next = if pending.expires <= now {
+        Err(Failure::Expired)
+    } else if completion.status != ActionStatus::Succeeded {
+        Err(Failure::Host(completion.status))
+    } else {
+        completion
+            .result_data
+            .as_ref()
+            .ok_or(Failure::Invalid)
+            .and_then(|result| pending.advance(&result.data))
+    };
+
+    let mut output = match next {
+        Ok(Next::Submit(mut command)) => {
+            command
+                .command_id
+                .push_str(&format!("-images-{}", pending.index));
+            core_output(super::HandlerOutput {
+                disposition: Disposition::Continue,
+                state_ops: vec![],
+                diagnostics: vec![],
+                commands: vec![command],
+            })
+        }
+        Ok(Next::Transfer(payload)) => {
+            return pending.emit(token, Some(state.revision), payload).map(Some);
+        }
+        Err(reason) => {
+            let mut failed = failure(event_id, stage, reason);
+            warn_uploads(&mut failed, pending.index + usize::from(created));
+            if completion.kind == "http.upload"
+                && matches!(
+                    completion.status,
+                    ActionStatus::TimedOut | ActionStatus::Unknown
+                )
+            {
+                if let TransferPayload::Core(CommandPayload::MessageReply(r)) =
+                    &mut failed.commands[0].payload
+                {
+                    r.content
+                        .push_str("本张图片的上传结果未知，GitHub 可能已保存。");
+                }
+            }
+            failed
+        }
+    };
+    let value = format!(r#"{{"done":true,"expires":{}}}"#, pending.expires).into_bytes();
+    output.state_ops.push(StateOp::Put(PutState {
+        key: key(token),
+        value,
+        expected_revision: Some(state.revision),
+    }));
+    Ok(Some(output))
+}
+
+fn warn_uploads(output: &mut Output, count: usize) {
+    if count > 0 {
+        if let TransferPayload::Core(CommandPayload::MessageReply(r)) =
+            &mut output.commands[0].payload
+        {
+            r.content.push_str(&retained(count));
+        }
+    }
+}
+
+pub(super) fn retained(count: usize) -> String {
+    format!("已有 {count} 张图片上传到 GitHub，未撤回。")
+}

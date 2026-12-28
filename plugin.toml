@@ -24,6 +24,12 @@ event = "action.completed"
 priority = 0
 scopes = []
 
+[[subscriptions]]
+id = "cleanup"
+event = "schedule.triggered"
+priority = 0
+scopes = []
+
 [[commands]]
 name = "whoami"
 aliases = []
@@ -46,14 +52,26 @@ aliases = []
 description = "追加评论：/comment <别名> <Issue 编号> <内容>，支持引用"
 
 [permissions]
+scheduler = true
 event_extensions = ["qq.official.raw"]
-actions = ["message.reply"]
+actions = ["message.reply", "http.download", "http.upload"]
 storage = "private"
 storage_quota_bytes = 1048576
 
 [[permissions.http]]
 host = "api.github.com"
 port = 443
-methods = ["POST"]
+methods = ["GET", "POST"]
 path_prefixes = ["/repos/"]
+credential = "github_issue"
+
+[[permissions.http]]
+host = "multimedia.nt.qq.com.cn"
+methods = ["GET"]
+path_prefixes = ["/download"]
+
+[[permissions.http]]
+host = "uploads.github.com"
+methods = ["POST"]
+path_prefixes = ["/user-attachments/assets"]
 credential = "github_issue"

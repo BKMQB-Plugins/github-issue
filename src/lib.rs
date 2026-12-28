@@ -1,15 +1,16 @@
 wit_bindgen::generate!({
     path: "wit",
-    world: "managed-plugin",
+    world: "transfer-managed-plugin",
 });
 
 mod aliases;
 mod management;
 mod quote;
+mod transfer;
 
 use aliases::{ALIAS_PREFIX, normalize_alias, parse_github_repository, parse_repository_path};
 use bkm::plugin::{queries, types};
-use exports::bkm::plugin::{handler::Guest as HandlerGuest, lifecycle::Guest as LifecycleGuest};
+use exports::bkm::plugin::{lifecycle::Guest as LifecycleGuest, transfer_handler};
 use serde::Deserialize;
 use serde_json::json;
 use types::{
@@ -62,48 +63,105 @@ impl LifecycleGuest for GithubIssuePlugin {
     }
 }
 
-impl HandlerGuest for GithubIssuePlugin {
-    fn on_event(event: EventEnvelope) -> Result<HandlerOutput, PluginError> {
-        match event.payload {
-            EventPayload::MessageCreated(ref message) => {
-                let Some(command) = queries::command_context() else {
-                    return Ok(ignored());
-                };
-                let prefix = queries::command_prefix();
-                if command.name.eq_ignore_ascii_case("whoami") {
-                    return Ok(handle_whoami(
-                        &event.event_id,
-                        &event.adapter_id,
-                        &message.sender.id,
-                        message.sender.display_name.as_deref(),
-                        &message.target,
-                    ));
-                }
-                if command.name.eq_ignore_ascii_case("aliasRepo") {
-                    return handle_alias(&event.event_id, &command.arguments, &prefix);
-                }
-                let comment = command.name.eq_ignore_ascii_case("comment");
-                if comment || command.name.eq_ignore_ascii_case("issue") {
-                    return handle_issue(
-                        &event.event_id,
-                        &event.adapter_id,
-                        &message.sender.id,
-                        message.sender.display_name.as_deref(),
-                        &message.target,
-                        &message.message_id,
-                        &command.arguments,
-                        &prefix,
-                        comment,
-                        quote::parts(&event).0.as_deref(),
-                    );
-                }
-                Ok(ignored())
+fn core_output(output: HandlerOutput) -> transfer_handler::Output {
+    transfer_handler::Output {
+        disposition: output.disposition,
+        state_ops: output.state_ops,
+        diagnostics: output.diagnostics,
+        commands: output
+            .commands
+            .into_iter()
+            .map(|c| transfer_handler::Command {
+                command_id: c.command_id,
+                idempotency_key: c.idempotency_key,
+                deadline_ms: c.deadline_ms,
+                payload: transfer_handler::TransferPayload::Core(c.payload),
+            })
+            .collect(),
+    }
+}
+
+impl transfer_handler::Guest for GithubIssuePlugin {
+    fn on_event(event: EventEnvelope) -> Result<transfer_handler::Output, PluginError> {
+        if let EventPayload::ActionCompleted(ref completion) = event.payload {
+            if let Some(next) = transfer::complete(&event.event_id, completion)? {
+                return Ok(next);
             }
-            EventPayload::ActionCompleted(completion) => {
-                handle_action_completion(&event.event_id, completion)
-            }
-            _ => Ok(ignored()),
         }
+        if let EventPayload::ScheduleTriggered(ref task) = event.payload {
+            return transfer::cleanup(task);
+        }
+        let mut urls = vec![];
+        let output = handle_event(&event, &mut urls)?;
+        submit(&event.event_id, output, urls)
+    }
+}
+
+fn submit(
+    id: &str,
+    mut output: HandlerOutput,
+    urls: Vec<String>,
+) -> Result<transfer_handler::Output, PluginError> {
+    if !urls.is_empty()
+        && matches!(
+            output.commands.as_slice(),
+            [Command {
+                payload: CommandPayload::HttpRequest(_),
+                ..
+            }]
+        )
+    {
+        return transfer::start(id, output.commands.remove(0), urls);
+    }
+    Ok(core_output(output))
+}
+
+fn handle_event(
+    event: &EventEnvelope,
+    urls: &mut Vec<String>,
+) -> Result<HandlerOutput, PluginError> {
+    match event.payload {
+        EventPayload::MessageCreated(ref message) => {
+            let Some(command) = queries::command_context() else {
+                return Ok(ignored());
+            };
+            let prefix = queries::command_prefix();
+            if command.name.eq_ignore_ascii_case("whoami") {
+                return Ok(handle_whoami(
+                    &event.event_id,
+                    &event.adapter_id,
+                    &message.sender.id,
+                    message.sender.display_name.as_deref(),
+                    &message.target,
+                ));
+            }
+            if command.name.eq_ignore_ascii_case("aliasRepo") {
+                return handle_alias(&event.event_id, &command.arguments, &prefix);
+            }
+            let comment = command.name.eq_ignore_ascii_case("comment");
+            if comment || command.name.eq_ignore_ascii_case("issue") {
+                let (quote, images) = quote::parts(event);
+                *urls = images;
+                return handle_issue(
+                    &event.event_id,
+                    &event.adapter_id,
+                    &message.sender.id,
+                    message.sender.display_name.as_deref(),
+                    &message.target,
+                    &message.message_id,
+                    &command.arguments,
+                    &prefix,
+                    comment,
+                    quote.as_deref(),
+                    urls,
+                );
+            }
+            Ok(ignored())
+        }
+        EventPayload::ActionCompleted(ref completion) => {
+            handle_action_completion(&event.event_id, completion)
+        }
+        _ => Ok(ignored()),
     }
 }
 
@@ -201,6 +259,7 @@ fn handle_issue(
     prefix: &str,
     comment: bool,
     quote: Option<&str>,
+    urls: &[String],
 ) -> Result<HandlerOutput, PluginError> {
     let usage = || {
         reply(
@@ -266,7 +325,7 @@ fn handle_issue(
                 .replace('\n', "\n> "),
         );
     }
-    if comment && user_body.trim().is_empty() {
+    if comment && urls.is_empty() && user_body.trim().is_empty() {
         return Ok(usage());
     }
     let body = issue_body_with_source(
@@ -281,6 +340,14 @@ fn handle_issue(
         return Ok(reply(event_id, "Issue 正文不能超过 60000 字节。"));
     }
     if alias == "TEST" {
+        if !urls.is_empty() {
+            if let Err(reason) = transfer::validate(urls, body.len()) {
+                return Ok(reply(event_id, reason));
+            }
+            for _ in urls {
+                user_body.push_str("\n[图片预览，未上传]");
+            }
+        }
         return Ok(reply(
             event_id,
             issue_test_reply(&title, &user_body, sender_id, target),
@@ -366,9 +433,20 @@ fn submission_command(
 
 fn handle_action_completion(
     event_id: &str,
-    completion: ActionCompleted,
+    completion: &ActionCompleted,
 ) -> Result<HandlerOutput, PluginError> {
-    let operation = match completion.command_id.as_str() {
+    let (id, warning) = match completion.command_id.split_once("-images-") {
+        Some((id, count)) => (
+            id,
+            transfer::retained(
+                count
+                    .parse()
+                    .map_err(|_| permanent("invalid image count"))?,
+            ),
+        ),
+        None => (completion.command_id.as_str(), String::new()),
+    };
+    let operation = match id {
         COMMENT_ID => "评论追加",
         CREATE_ISSUE_COMMAND_ID => "Issue 创建",
         _ => return Ok(ignored()),
@@ -382,18 +460,21 @@ fn handle_action_completion(
             .as_deref()
             .map(safe_excerpt)
             .unwrap_or_else(|| "请求未成功完成".to_owned());
-        return Ok(reply(event_id, format!("GitHub {operation}失败：{detail}")));
-    }
-    let Some(result) = completion.result_data else {
         return Ok(reply(
             event_id,
-            format!("GitHub {operation}失败：Host 未返回响应。"),
+            format!("GitHub {operation}失败：{detail}{warning}"),
+        ));
+    }
+    let Some(result) = &completion.result_data else {
+        return Ok(reply(
+            event_id,
+            format!("GitHub {operation}失败：Host 未返回响应。{warning}"),
         ));
     };
     let response: HttpResponse = serde_json::from_slice(&result.data)
         .map_err(|error| permanent(&format!("invalid HTTP completion: {error}")))?;
     if response.status == 201 {
-        if completion.command_id == COMMENT_ID {
+        if id == COMMENT_ID {
             #[derive(Deserialize)]
             struct Comment {
                 html_url: String,
@@ -422,7 +503,7 @@ fn handle_action_completion(
     Ok(reply(
         event_id,
         format!(
-            "❌ GitHub {operation}失败\nHTTP {}：{}",
+            "❌ GitHub {operation}失败\nHTTP {}：{}{warning}",
             response.status,
             safe_excerpt(&message)
         ),
@@ -567,7 +648,12 @@ fn permanent(message: &str) -> PluginError {
 }
 
 fn host_error(error: types::HostError) -> PluginError {
-    permanent(&format!("Host query failed: {}", error.message))
+    let mut failure = permanent(&format!("Host query failed: {}", error.message));
+    if error.retryable {
+        failure.code = PluginErrorCode::Transient;
+        failure.retryable = true;
+    }
+    failure
 }
 
 fn safe_excerpt(message: &str) -> String {
@@ -612,6 +698,7 @@ mod tests {
             "/",
             comment,
             quote,
+            &[],
         )
         .unwrap();
         let [cmd] = output.commands.as_slice() else {
@@ -625,6 +712,7 @@ mod tests {
 
     #[test]
     fn comments_and_issues_quote_each_line_in_dry_runs() {
+        assert!(preview("TEST 12", true, Some("[图片]")).contains("> [图片]"));
         assert!(
             preview("TEST 23\r\n    first\n    second", true, None)
                 .contains("正文：\n    first\n    second")
@@ -661,7 +749,7 @@ mod tests {
         let body = br#"{"html_url":"https://github.com/owner/repo/issues/12#issuecomment-1"}"#;
         let output = super::handle_action_completion(
             "e",
-            types::ActionCompleted {
+            &types::ActionCompleted {
                 source_event_id: "e".into(),
                 source_invocation_id: "i".into(),
                 command_id: cmd.command_id,
@@ -702,6 +790,7 @@ mod tests {
             "喵!",
             false,
             None,
+            &[],
         )
         .unwrap();
         let CommandPayload::MessageReply(reply) = &output.commands[0].payload else {
@@ -727,6 +816,7 @@ mod tests {
             "喵!",
             false,
             None,
+            &[],
         )
         .unwrap();
         let CommandPayload::MessageReply(reply) = &output.commands[0].payload else {
