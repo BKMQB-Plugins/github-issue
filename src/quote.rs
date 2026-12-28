@@ -1,16 +1,81 @@
 use serde_json::Value;
-
-pub(super) fn extract(event: &super::EventEnvelope) -> Option<String> {
-    let raw = event
+pub(super) fn parts(event: &super::EventEnvelope) -> (Option<String>, Vec<String>) {
+    event
         .extensions
         .iter()
-        .find(|extension| extension.namespace == "qq.official.raw")?;
-    extract_raw(&raw.data)
+        .find(|e| e.namespace == "qq.official.raw")
+        .and_then(|e| serde_json::from_slice::<Value>(&e.data).ok())
+        .map(|raw| (extract_message(&raw["d"]), image_urls(&raw["d"])))
+        .unwrap_or_default()
 }
 
+fn image_urls(message: &Value) -> Vec<String> {
+    let mut urls = Vec::new();
+    let parallel = &message["parallel_message"];
+    let elements = [&message["msg_elements"], &parallel["msg_elements"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter(|e| e["message_type"] == 103);
+    let quoted = elements
+        .chain(parallel["msg_nodes"].as_array().into_iter().flatten())
+        .filter(|_| message["message_type"] == 103);
+    for item in std::iter::once(message).chain(quoted) {
+        for file in item["attachments"].as_array().into_iter().flatten() {
+            if !image(file) {
+                continue;
+            }
+            // An empty URL makes the entire transfer fail validation before publishing.
+            let url = file["url"].as_str().unwrap_or_default();
+            if !urls.iter().any(|u| u == url) {
+                urls.push(url.to_owned());
+                if urls.len() > 4 {
+                    return urls;
+                }
+            }
+        }
+    }
+    urls
+}
+
+#[test]
+fn direct_and_quoted_images_preserve_order() {
+    let file = serde_json::json!({"content_type":"image/png","url":"first"});
+    let d = serde_json::json!({"message_type":103,"attachments":[file],
+        "msg_elements":[{"message_type":103,"attachments":[file,{"content_type":"image/jpeg","url":"second"}]}]});
+    assert_eq!(image_urls(&d), ["first", "second"]);
+}
+
+#[test]
+fn nested_images_and_invalid_attachments_are_not_lost() {
+    use serde_json::json;
+    let image = json!({"content_type":"image/jpeg","url":"url"});
+    let missing = json!({"content_type":"image/png"});
+    for key in ["msg_nodes", "msg_elements"] {
+        let d = json!({"message_type":103,"parallel_message":{(key):[{"message_type":103,"attachments":[image]}]}});
+        assert_eq!(image_urls(&d), ["url"]);
+    }
+    assert_eq!(image_urls(&json!({"attachments":[missing]})), [""]);
+    assert_eq!(
+        image_urls(&json!({"attachments":[image,missing]})),
+        ["url", ""]
+    );
+}
+
+fn image(file: &Value) -> bool {
+    file["content_type"]
+        .as_str()
+        .and_then(|m| m.get(..6))
+        .is_some_and(|p| p.eq_ignore_ascii_case("image/"))
+}
+
+#[cfg(test)]
 fn extract_raw(data: &[u8]) -> Option<String> {
     let raw: Value = serde_json::from_slice(data).ok()?;
-    let message = raw.get("d")?;
+    extract_message(&raw["d"])
+}
+
+fn extract_message(message: &Value) -> Option<String> {
     if message.get("message_type")?.as_u64()? != 103 {
         return None;
     }
@@ -36,14 +101,7 @@ fn contents(items: &Value, elements: bool) -> Option<String> {
             let mut line = String::new();
             if elements || text.is_empty() {
                 for file in item["attachments"].as_array().into_iter().flatten() {
-                    let marker = if file["content_type"]
-                        .as_str()
-                        .is_some_and(|mime| mime.starts_with("image/"))
-                    {
-                        "[图片]"
-                    } else {
-                        "[附件]"
-                    };
+                    let marker = if image(file) { "[图片]" } else { "[附件]" };
                     line.push_str(marker);
                 }
             }
@@ -118,4 +176,15 @@ mod tests {
             None
         );
     }
+}
+
+#[test]
+fn duplicates_at_limit_do_not_hide_a_fifth_image() {
+    use serde_json::json;
+    let file = |i| json!({"content_type":"Image/PNG","url":format!("{i}")});
+    let mut d = json!({"message_type":103,"attachments":[file(1),file(2),file(3),file(4)],
+        "msg_elements":[{"message_type":103,"attachments":[file(1)]}]});
+    assert_eq!(image_urls(&d), ["1", "2", "3", "4"]);
+    d["msg_elements"][0]["attachments"] = json!([file(1), file(5), file(6)]);
+    assert_eq!(image_urls(&d), ["1", "2", "3", "4", "5"]);
 }

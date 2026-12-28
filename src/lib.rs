@@ -94,7 +94,7 @@ impl HandlerGuest for GithubIssuePlugin {
                         &command.arguments,
                         &prefix,
                         comment,
-                        quote::extract(&event).as_deref(),
+                        quote::parts(&event).0.as_deref(),
                     );
                 }
                 Ok(ignored())
