@@ -494,3 +494,7 @@ mod tests {
         assert_eq!(d.args.len(), 59000);
     }
 }
+
+#[cfg(test)]
+#[path = "draft_tests.rs"]
+mod queries;
