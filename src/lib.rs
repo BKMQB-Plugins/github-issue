@@ -711,6 +711,37 @@ mod tests {
     }
 
     #[test]
+    fn test_images_stay_offline() {
+        for (comment, args) in [(true, "TEST 13"), (false, "TEST title")] {
+            let out = super::handle_issue(
+                "e",
+                "a",
+                "s",
+                None,
+                &MessageTarget::Private("p".into()),
+                "m",
+                args,
+                "/",
+                comment,
+                None,
+                &["https://multimedia.nt.qq.com.cn/download?id=1".into()],
+            )
+            .unwrap();
+            let result = super::submit(
+                "e",
+                out,
+                vec!["https://multimedia.nt.qq.com.cn/download?id=1".into()],
+            )
+            .unwrap();
+            assert!(result.state_ops.is_empty());
+            assert_eq!(result.commands.len(), 1);
+            assert!(
+                matches!(&result.commands[0].payload, super::transfer_handler::TransferPayload::Core(CommandPayload::MessageReply(r)) if r.content.contains("[图片预览，未上传]") && !r.content.contains("> [图片]"))
+            );
+        }
+    }
+
+    #[test]
     fn comments_and_issues_quote_each_line_in_dry_runs() {
         assert!(preview("TEST 12", true, Some("[图片]")).contains("> [图片]"));
         assert!(

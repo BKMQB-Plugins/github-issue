@@ -557,3 +557,287 @@ fn warn_uploads(output: &mut Output, count: usize) {
 pub(super) fn retained(count: usize) -> String {
     format!("已有 {count} 张图片上传到 GitHub，未撤回。")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pending() -> Pending {
+        Pending {
+            expires: TTL_MS,
+            original_event: "message".into(),
+            source_event: "message".into(),
+            repository: "owner/repo".into(),
+            number: Some(12),
+            title: String::new(),
+            body: format!("正文\n\n{SOURCE}metadata"),
+            urls: (1..=2)
+                .map(|i| format!("https://multimedia.nt.qq.com.cn/download?id={i}"))
+                .collect(),
+            repository_id: None,
+            uploading: false,
+            index: 0,
+        }
+    }
+
+    fn http(status: u16, body: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({"status":status,"body":body.to_string().into_bytes()})).unwrap()
+    }
+
+    fn comment(body: &str) -> super::super::Command {
+        crate::submission_command("message", "owner/repo", "", body, Some(12)).unwrap()
+    }
+
+    #[test]
+    fn abandoned_transfer_expires_without_a_completion() {
+        let start = |now, state| {
+            start_with("message", comment(SOURCE), pending().urls, now, |_| {
+                Ok(state)
+            })
+            .unwrap()
+        };
+        let first = start(0, None);
+        let [StateOp::Put(put)] = &first.state_ops[..] else {
+            panic!()
+        };
+        let entry = || crate::types::StateEntry {
+            key: put.key.clone(),
+            value: put.value.clone(),
+            revision: 7,
+        };
+        assert!(expired_entries(vec![entry()], "other", TTL_MS - 1).is_empty());
+        assert!(expired_entries(vec![entry()], &put.key, TTL_MS).is_empty());
+        assert!(
+            matches!(&expired_entries(vec![entry()], "other", TTL_MS)[..],
+            [StateOp::Delete(d)] if d.key == put.key && d.expected_revision == Some(7))
+        );
+        let retry = start(
+            TTL_MS,
+            Some(crate::types::StateValue {
+                value: put.value.clone(),
+                revision: 7,
+            }),
+        );
+        assert!(
+            matches!(&retry.state_ops[..], [StateOp::Put(p)] if p.expected_revision == Some(7))
+        );
+        assert_ne!(first.commands[0].command_id, retry.commands[0].command_id);
+    }
+
+    #[test]
+    fn reserves_longest_links_before_reading_state() {
+        let urls = pending().urls;
+        let url = format!("{ASSET_PREFIX}{}", "a".repeat(MAX_ASSET_ID));
+        let limit = BODY_LIMIT - markdown(1, &url).len() * urls.len();
+        let rejected = start_with(
+            "message",
+            comment(&"a".repeat(limit + 1)),
+            urls.clone(),
+            0,
+            |_| panic!(),
+        )
+        .unwrap();
+        assert!(rejected.state_ops.is_empty());
+        assert!(matches!(
+            rejected.commands[0].payload,
+            TransferPayload::Core(CommandPayload::MessageReply(_))
+        ));
+        let accepted = start_with("message", comment(&"a".repeat(limit)), urls, 0, |_| {
+            Ok(None)
+        })
+        .unwrap();
+        assert!(matches!(accepted.state_ops.as_slice(), [StateOp::Put(_)]));
+    }
+
+    #[test]
+    fn round_trip_retries_reads_and_cleans_up_both_outcomes() {
+        use crate::types::{EncodedValue, HostError, HostErrorCode, StateValue};
+        let input = pending();
+        let mut out =
+            start_with("message", comment(&input.body), input.urls, 0, |_| Ok(None)).unwrap();
+        let mut source = "message".to_owned();
+        let mut previous = None;
+        for revision in 1..=5 {
+            let [StateOp::Put(put)] = out.state_ops.as_slice() else {
+                panic!()
+            };
+            assert_eq!(
+                put.expected_revision,
+                (revision > 1).then_some(revision - 1)
+            );
+            let get = |key: &str| {
+                assert_eq!(key, put.key);
+                Ok(Some(StateValue {
+                    revision,
+                    value: put.value.clone(),
+                }))
+            };
+            let [command] = out.commands.as_slice() else {
+                panic!()
+            };
+            let (kind, data) = match &command.payload {
+                TransferPayload::Core(CommandPayload::HttpRequest(req)) => {
+                    assert_eq!(req.method, "GET");
+                    assert_eq!(req.url, "https://api.github.com/repos/owner/repo");
+                    ("http.request", http(200, json!({"id":42})))
+                }
+                TransferPayload::HttpDownload(req) => {
+                    assert!(req.url.ends_with(&format!("?id={}", revision / 2)));
+                    (
+                        "http.download",
+                        br#"{"asset_id":"asset","mime_type":"image/png"}"#.to_vec(),
+                    )
+                }
+                TransferPayload::HttpUpload(req) => {
+                    assert_eq!(req.asset_id, "asset");
+                    assert!(
+                        req.url
+                            .ends_with("&content_type=image%2Fpng&repository_id=42")
+                    );
+                    assert!(
+                        req.headers
+                            .iter()
+                            .any(|h| h.value == "application/octet-stream")
+                    );
+                    (
+                        "http.upload",
+                        http(201, json!({"url":format!("{ASSET_PREFIX}{}",revision/2)})),
+                    )
+                }
+                _ => panic!(),
+            };
+            let event = format!("event-{revision}");
+            if let Some(stale) = previous.as_ref() {
+                let ignored = complete_with(&event, stale, 1, get).unwrap().unwrap();
+                assert!(ignored.commands.is_empty() && ignored.state_ops.is_empty());
+            }
+            let mut receipt = ActionCompleted {
+                source_event_id: source,
+                source_invocation_id: "invocation".into(),
+                command_id: command.command_id.clone(),
+                kind: kind.into(),
+                status: ActionStatus::Succeeded,
+                retryable: false,
+                error_code: None,
+                error_message: None,
+                result_data: Some(EncodedValue {
+                    schema_version: "1".into(),
+                    content_type: "application/json".into(),
+                    data,
+                }),
+            };
+            if revision == 5 {
+                receipt.status = ActionStatus::Denied;
+                receipt.error_message = Some("secret signed URL".into());
+                receipt.error_code = Some("secret".into());
+                let failed = complete_with(&event, &receipt, 1, get).unwrap().unwrap();
+                let TransferPayload::Core(CommandPayload::MessageReply(msg)) =
+                    &failed.commands[0].payload
+                else {
+                    panic!()
+                };
+                assert!(msg.content.contains("GitHub 图片上传") && msg.content.contains("Denied"));
+                assert!(!msg.content.contains("secret"));
+                assert!(msg.content.contains("1 张图片"));
+                assert!(
+                    matches!(&failed.state_ops[..], [StateOp::Put(d)] if d.key == put.key && d.expected_revision == Some(revision))
+                );
+                let StateOp::Put(marker) = &failed.state_ops[0] else {
+                    panic!()
+                };
+                assert!(
+                    start_with("message", comment(SOURCE), pending().urls, 2, |_| Ok(Some(
+                        StateValue {
+                            value: marker.value.clone(),
+                            revision: 6
+                        }
+                    )))
+                    .unwrap()
+                    .commands
+                    .is_empty()
+                );
+                receipt.status = ActionStatus::Succeeded;
+                let error = complete_with(&event, &receipt, 1, |_| {
+                    Err(HostError {
+                        code: HostErrorCode::Transient,
+                        message: "busy".into(),
+                        retryable: true,
+                    })
+                })
+                .unwrap_err();
+                assert!(error.retryable);
+                assert_eq!(error.code, crate::types::PluginErrorCode::Transient);
+            }
+            let next = complete_with(&event, &receipt, 1, get).unwrap().unwrap();
+            if revision == 5 {
+                assert!(
+                    matches!(&next.state_ops[..], [StateOp::Put(d)] if d.key == put.key && d.expected_revision == Some(revision))
+                );
+            }
+            if let [StateOp::Put(marker)] = next.state_ops.as_slice() {
+                if revision == 5 {
+                    let replay = start_with("message", comment(SOURCE), pending().urls, 10, |_| {
+                        Ok(Some(StateValue {
+                            value: marker.value.clone(),
+                            revision: 6,
+                        }))
+                    })
+                    .unwrap();
+                    assert!(replay.commands.is_empty());
+                    assert!(!String::from_utf8_lossy(&marker.value).contains("qq.com"));
+                }
+            }
+            previous = Some(receipt);
+            source = event;
+            out = next;
+        }
+        let command = out.commands.pop().unwrap();
+        assert_eq!(
+            command.idempotency_key.as_deref(),
+            Some("message/github-issue")
+        );
+        let TransferPayload::Core(CommandPayload::HttpRequest(req)) = command.payload else {
+            panic!()
+        };
+        assert!(req.url.ends_with("/owner/repo/issues/12/comments"));
+        let body: serde_json::Value = serde_json::from_slice(&req.body.unwrap()).unwrap();
+        let body = body["body"].as_str().unwrap();
+        assert!(body.find("assets/1").unwrap() < body.find("assets/2").unwrap());
+        assert!(body.find("assets/2").unwrap() < body.find(SOURCE).unwrap());
+        assert!(!body.contains("qq.com"));
+    }
+
+    #[test]
+    fn rejects_untrusted_urls_and_unexpected_responses() {
+        for url in [
+            "https://multimedia.nt.qq.com.cn/download/../other",
+            "https://multimedia.nt.qq.com.cn/download#fragment",
+            "https://multimedia.nt.qq.com.cn@other.test/download",
+        ] {
+            assert!(!valid_url(url));
+        }
+        let mut state = pending();
+        assert!(matches!(
+            state.advance(&http(403, json!({"id":42}))),
+            Err(Failure::Http(403))
+        ));
+        state.advance(&http(200, json!({"id":42}))).unwrap();
+        assert!(matches!(
+            state.advance(br#"{"asset_id":"asset","mime_type":"text/html"}"#),
+            Err(Failure::Format)
+        ));
+        state
+            .advance(br#"{"asset_id":"asset","mime_type":"image/png"}"#)
+            .unwrap();
+        assert!(
+            state
+                .advance(&http(
+                    201,
+                    json!({"url":"https://github.com/user-attachments/assets/id)![x](bad"})
+                ))
+                .is_err()
+        );
+        assert_eq!(state.index, 0);
+    }
+}
