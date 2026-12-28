@@ -4,6 +4,7 @@ wit_bindgen::generate!({
 });
 
 mod aliases;
+mod draft;
 mod management;
 mod quote;
 mod transfer;
@@ -84,12 +85,28 @@ fn core_output(output: HandlerOutput) -> transfer_handler::Output {
 impl transfer_handler::Guest for GithubIssuePlugin {
     fn on_event(event: EventEnvelope) -> Result<transfer_handler::Output, PluginError> {
         if let EventPayload::ActionCompleted(ref completion) = event.payload {
+            if completion.command_id.starts_with("draft-")
+                && matches!(
+                    completion.kind.as_str(),
+                    "schedule.create" | "message.reply"
+                )
+            {
+                return draft::receipt(&event.event_id, completion);
+            }
             if let Some(next) = transfer::complete(&event.event_id, completion)? {
                 return Ok(next);
             }
         }
         if let EventPayload::ScheduleTriggered(ref task) = event.payload {
+            if task.task_id.starts_with("draft-") {
+                return draft::cleanup(task);
+            }
             return transfer::cleanup(task);
+        }
+        if let EventPayload::MessageCreated(ref msg) = event.payload {
+            if let Some(output) = draft::dispatch(&event, msg)? {
+                return Ok(output);
+            }
         }
         let mut urls = vec![];
         let output = handle_event(&event, &mut urls)?;
@@ -140,7 +157,9 @@ fn handle_event(
             }
             let comment = command.name.eq_ignore_ascii_case("comment");
             if comment || command.name.eq_ignore_ascii_case("issue") {
-                let (quote, images) = quote::parts(event);
+                let Some((quote, images)) = quote::parts(event) else {
+                    return Ok(reply(&event.event_id, "消息解析失败，未提交。"));
+                };
                 *urls = images;
                 return handle_issue(
                     &event.event_id,
@@ -247,6 +266,25 @@ fn handle_alias_with_queries(
     })
 }
 
+fn comment_body<'a>(arguments: &'a str, raw: &str, rest: &'a str) -> &'a str {
+    let tail = arguments
+        .trim_start()
+        .split_once(char::is_whitespace)
+        .and_then(|(_, tail)| tail.trim_start().strip_prefix(raw))
+        .unwrap_or_default();
+    if tail
+        .split('\n')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        rest
+    } else {
+        tail.trim_start()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_issue(
     event_id: &str,
@@ -280,22 +318,7 @@ fn handle_issue(
         let Some(raw) = parts.next() else {
             return Ok(usage());
         };
-        let tail = arguments
-            .trim_start()
-            .split_once(char::is_whitespace)
-            .and_then(|(_, tail)| tail.trim_start().strip_prefix(raw))
-            .unwrap_or_default();
-        let text = if tail
-            .split('\n')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-        {
-            rest
-        } else {
-            tail.trim_start()
-        };
+        let text = comment_body(arguments, raw, rest);
         let digits = raw.strip_prefix('#').unwrap_or(raw);
         let Some(number) = digits
             .parse::<u64>()
@@ -317,13 +340,7 @@ fn handle_issue(
         if !user_body.is_empty() {
             user_body.push_str("\n\n");
         }
-        user_body.push_str("> ");
-        user_body.push_str(
-            &quote
-                .replace("\r\n", "\n")
-                .replace('\r', "\n")
-                .replace('\n', "\n> "),
-        );
+        user_body.push_str(&quoted(quote));
     }
     if comment && urls.is_empty() && user_body.trim().is_empty() {
         return Ok(usage());
@@ -339,19 +356,21 @@ fn handle_issue(
     if body.len() > 60_000 {
         return Ok(reply(event_id, "Issue 正文不能超过 60000 字节。"));
     }
-    if alias == "TEST" {
-        if !urls.is_empty() {
-            if let Err(reason) = transfer::validate(urls, body.len()) {
-                return Ok(reply(event_id, reason));
-            }
-            for _ in urls {
-                user_body.push_str("\n[图片预览，未上传]");
-            }
+    if !urls.is_empty() {
+        if let Err(reason) = transfer::validate(urls, body.len()) {
+            return Ok(reply(event_id, reason));
         }
-        return Ok(reply(
+    }
+    if alias == "TEST" {
+        for _ in urls {
+            user_body.push_str("\n[图片预览，未上传]");
+        }
+        let mut preview = reply(
             event_id,
             issue_test_reply(&title, &user_body, sender_id, target),
-        ));
+        );
+        preview.commands[0].command_id = "preview".into();
+        return Ok(preview);
     }
     if !can_submit()? {
         return Ok(reply(event_id, "你没有通过此插件提交 Issue 或评论的权限。"));
@@ -549,6 +568,15 @@ fn config_value<T: for<'de> Deserialize<'de>>(
         .transpose()
 }
 
+fn quoted(text: &str) -> String {
+    format!(
+        "> {}",
+        text.replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\n> ")
+    )
+}
+
 fn issue_body_with_source(
     user_body: &str,
     adapter_id: &str,
@@ -577,13 +605,18 @@ fn issue_body_with_source(
 
 fn issue_test_reply(title: &str, body: &str, sender_id: &str, target: &MessageTarget) -> String {
     let (_, source_id) = source_parts(target);
-    format!(
+    let mut preview = format!(
         "✅ 测试通过\n标题：{}\n正文：\n{}\n发送者 ID：{}\n来源 ID：{}",
         title,
         body,
         safe_metadata_value(sender_id),
         safe_metadata_value(source_id),
-    )
+    );
+    if let Some((end, _)) = preview.char_indices().nth(1300) {
+        preview.truncate(end);
+        preview.push_str("\n…（预览过长，已截断）");
+    }
+    preview
 }
 
 fn source_parts(target: &MessageTarget) -> (&'static str, &str) {

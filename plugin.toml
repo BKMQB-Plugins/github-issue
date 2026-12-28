@@ -44,12 +44,17 @@ description = "绑定 GitHub 仓库别名：/aliasRepo <别名> <仓库 URL>"
 [[commands]]
 name = "issue"
 aliases = []
-description = "创建 GitHub Issue：/issue <别名> <标题>，后续行作为正文，支持引用"
+description = "创建 Issue：/issue <别名> <标题>，支持引用和多行正文。分条收集请单独发送 /issue <别名> <标题> <<EOF，收到确认后再发正文，单独发送 EOF 提交。"
 
 [[commands]]
 name = "comment"
 aliases = []
-description = "追加评论：/comment <别名> <Issue 编号> <内容>，支持引用"
+description = "追加评论：/comment <别名> <编号> <内容>，支持引用。分条收集请单独发送 /comment <别名> <编号> <<EOF，收到确认后再发正文，单独发送 EOF 提交。"
+
+[[commands]]
+name = "cancel"
+aliases = []
+description = "取消本会话正在收集的 Issue 或评论"
 
 [permissions]
 scheduler = true

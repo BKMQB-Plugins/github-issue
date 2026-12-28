@@ -1,12 +1,51 @@
 use serde_json::Value;
-pub(super) fn parts(event: &super::EventEnvelope) -> (Option<String>, Vec<String>) {
-    event
+fn message(event: &super::EventEnvelope) -> Option<Value> {
+    let Some(ext) = event
         .extensions
         .iter()
         .find(|e| e.namespace == "qq.official.raw")
-        .and_then(|e| serde_json::from_slice::<Value>(&e.data).ok())
-        .map(|raw| (extract_message(&raw["d"]), image_urls(&raw["d"])))
-        .unwrap_or_default()
+    else {
+        return Some(Value::Null);
+    };
+    let mut raw: Value = serde_json::from_slice(&ext.data).ok()?;
+    let d = raw.get_mut("d").filter(|d| d.is_object())?;
+    let parallel = &d["parallel_message"];
+    if !parallel.is_null() && !parallel.is_object() {
+        return None;
+    }
+    let lists = [
+        &d["msg_elements"],
+        &parallel["msg_elements"],
+        &parallel["msg_nodes"],
+    ];
+    if lists.iter().any(|v| !v.is_null() && !v.is_array()) {
+        return None;
+    }
+    for item in std::iter::once(&*d).chain(lists.into_iter().filter_map(Value::as_array).flatten())
+    {
+        if !item.is_object()
+            || (!item["message_type"].is_null() && !item["message_type"].is_u64())
+            || (!item["content"].is_null() && !item["content"].is_string())
+        {
+            return None;
+        }
+        if !item["attachments"].is_null() {
+            for f in item["attachments"].as_array()? {
+                if !f.is_object()
+                    || (!f["content_type"].is_null() && !f["content_type"].is_string())
+                    || (!f["url"].is_null() && !f["url"].is_string())
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(d.take())
+}
+
+pub(super) fn parts(event: &super::EventEnvelope) -> Option<(Option<String>, Vec<String>)> {
+    let d = message(event)?;
+    Some((extract_message(&d), image_urls(&d)))
 }
 
 fn image_urls(message: &Value) -> Vec<String> {
@@ -187,4 +226,19 @@ fn duplicates_at_limit_do_not_hide_a_fifth_image() {
     assert_eq!(image_urls(&d), ["1", "2", "3", "4"]);
     d["msg_elements"][0]["attachments"] = json!([file(1), file(5), file(6)]);
     assert_eq!(image_urls(&d), ["1", "2", "3", "4", "5"]);
+}
+
+pub(super) fn mixed_terminator(event: &super::EventEnvelope) -> bool {
+    message(event).is_none_or(|d| {
+        let p = &d["parallel_message"];
+        d["message_type"] == 103
+            || [
+                &d["attachments"],
+                &d["msg_elements"],
+                &p["msg_nodes"],
+                &p["msg_elements"],
+            ]
+            .into_iter()
+            .any(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+    })
 }
